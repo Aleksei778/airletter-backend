@@ -67,19 +67,19 @@ func TestUnsubscribeToken(t *testing.T) {
 }
 
 func TestSendInterval(t *testing.T) {
-	cfg := &config.Config{SendIntervalSeconds: 3, MaxSendIntervalSeconds: 3600}
+	cfg := &config.Config{SendIntervalSeconds: 3}
 	tests := []struct {
 		requested int
 		want      int
 		ok        bool
 	}{
-		{requested: 0, want: 3, ok: true},
-		{requested: 3, want: 3, ok: true},
-		{requested: 90, want: 90, ok: true},
-		{requested: 3600, want: 3600, ok: true},
-		{requested: 2, ok: false},
+		{requested: 0, want: 8, ok: true},
+		{requested: 8, want: 8, ok: true},
+		{requested: 35, want: 35, ok: true},
+		{requested: 60, want: 60, ok: true},
+		{requested: 7, ok: false},
 		{requested: -5, ok: false},
-		{requested: 3601, ok: false},
+		{requested: 61, ok: false},
 	}
 	for _, tt := range tests {
 		got, err := SendInterval(tt.requested, cfg)

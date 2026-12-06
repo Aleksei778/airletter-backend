@@ -17,6 +17,8 @@ const (
 
 	QueueSend    = "send"
 	QueueDefault = "default"
+
+	SendTaskTimeout = 2 * time.Minute
 )
 
 type SendEmailPayload struct {
@@ -35,7 +37,7 @@ func NewSendEmailTask(recipientID uint, maxRetry int, delay time.Duration) (*asy
 		asynq.TaskID(fmt.Sprintf("send:%d", recipientID)),
 		asynq.Queue(QueueSend),
 		asynq.MaxRetry(maxRetry),
-		asynq.Timeout(2*time.Minute),
+		asynq.Timeout(SendTaskTimeout),
 		asynq.ProcessIn(delay),
 	), nil
 }

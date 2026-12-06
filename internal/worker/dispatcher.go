@@ -26,8 +26,7 @@ const staleAfter = time.Hour
 //     turn comes before the next run, never exceeding the plan's daily limit
 //  3. marks campaigns without unsent recipients as completed
 //
-// Emails of one user are spaced by the pause of the campaign each belongs
-// to (at least SendInterval) plus jitter, so Gmail does not flag the account.
+// Emails of one user are scheduled using each campaign's pause plus jitter.
 // The moment the next email may go out is kept in Redis between runs, so a
 // pause longer than the dispatch period is kept too. Releasing only what fits
 // before the next run keeps one big campaign from blocking other users.
@@ -145,15 +144,12 @@ func (d *Dispatcher) dispatchUser(ctx context.Context, userID uint) error {
 	return nil
 }
 
-// interval is the pause after an email of a campaign that asked for
-// campaignSeconds (0: the default), never shorter than SendInterval
 func (d *Dispatcher) interval(campaignSeconds int) time.Duration {
-	seconds := max(campaignSeconds, d.cfg.SendIntervalSeconds)
 	jitter := time.Duration(0)
 	if d.cfg.SendJitterSeconds > 0 {
 		jitter = time.Duration(rand.Int64N(int64(d.cfg.SendJitterSeconds) * int64(time.Second)))
 	}
-	return time.Duration(seconds)*time.Second + jitter
+	return d.cfg.SendPause(campaignSeconds) + jitter
 }
 
 func later(a, b time.Time) time.Time {

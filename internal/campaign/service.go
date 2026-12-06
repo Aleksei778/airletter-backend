@@ -217,10 +217,10 @@ func (s *Service) Create(ctx context.Context, u *user.User, in CreateInput) (*Cr
 // 0 means the server default, otherwise it must be within the allowed range
 func SendInterval(requested int, cfg *config.Config) (int, error) {
 	if requested == 0 {
-		return cfg.SendIntervalSeconds, nil
+		return cfg.DefaultSendIntervalSeconds(), nil
 	}
-	if requested < cfg.SendIntervalSeconds || requested > cfg.MaxSendIntervalSeconds {
-		return 0, invalid("send_interval_seconds must be between %d and %d", cfg.SendIntervalSeconds, cfg.MaxSendIntervalSeconds)
+	if requested < config.MinSendIntervalSeconds || requested > config.MaxSendIntervalSeconds {
+		return 0, invalid("send_interval_seconds must be between %d and %d", config.MinSendIntervalSeconds, config.MaxSendIntervalSeconds)
 	}
 	return requested, nil
 }
