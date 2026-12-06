@@ -4,8 +4,14 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"fmt"
+	"time"
 
 	"github.com/caarlos0/env/v11"
+)
+
+const (
+	MinSendIntervalSeconds = 8
+	MaxSendIntervalSeconds = 60
 )
 
 type Config struct {
@@ -24,12 +30,9 @@ type Config struct {
 	// Queue (asynq)
 	WorkerConcurrency int `env:"WORKER_CONCURRENCY" envDefault:"10"`
 	SendMaxRetries    int `env:"SEND_MAX_RETRIES" envDefault:"5"`
-	// Pause between two emails of the same user, plus random jitter up to
-	// SendJitterSeconds. A campaign may ask for a longer pause (up to
-	// MaxSendIntervalSeconds) but never a shorter one.
-	SendIntervalSeconds    int `env:"SEND_INTERVAL_SECONDS" envDefault:"3"`
-	MaxSendIntervalSeconds int `env:"MAX_SEND_INTERVAL_SECONDS" envDefault:"3600"`
-	SendJitterSeconds      int `env:"SEND_JITTER_SECONDS" envDefault:"2"`
+	// Default pause for campaigns without an explicit interval.
+	SendIntervalSeconds int `env:"SEND_INTERVAL_SECONDS" envDefault:"8"`
+	SendJitterSeconds   int `env:"SEND_JITTER_SECONDS" envDefault:"2"`
 	// How often the dispatcher releases pending recipients into the queue
 	DispatchIntervalSeconds int `env:"DISPATCH_INTERVAL_SECONDS" envDefault:"30"`
 	// Max recipients in a single campaign
@@ -82,6 +85,17 @@ type Config struct {
 	Port string `env:"APP_PORT" envDefault:"8080"`
 	// Secure cookies require HTTPS; disable only for plain-http local development
 	CookieSecure bool `env:"COOKIE_SECURE" envDefault:"true"`
+}
+
+func (c *Config) DefaultSendIntervalSeconds() int {
+	return min(max(c.SendIntervalSeconds, MinSendIntervalSeconds), MaxSendIntervalSeconds)
+}
+
+func (c *Config) SendPause(campaignSeconds int) time.Duration {
+	if campaignSeconds == 0 {
+		campaignSeconds = c.DefaultSendIntervalSeconds()
+	}
+	return time.Duration(max(campaignSeconds, MinSendIntervalSeconds)) * time.Second
 }
 
 func (c *Config) ExtensionOrigin() string {

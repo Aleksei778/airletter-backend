@@ -3,11 +3,14 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/mail"
+	"time"
 
 	"airletter/internal/campaign"
+	"airletter/internal/config"
 	"airletter/internal/google/gmail"
 	"airletter/internal/mailer"
 	"airletter/internal/queue"
@@ -25,14 +28,15 @@ type Sender struct {
 	tokens    *token.Service
 	gmail     *gmail.Service
 	redis     *redis.Client
+	cfg       *config.Config
 	// public site address for the footer links
 	siteURL string
 	// signs unsubscribe links
 	unsubKey []byte
 }
 
-func NewSender(campaigns *campaign.Repository, users *user.Service, tokens *token.Service, gm *gmail.Service, rdb *redis.Client, siteURL string, unsubKey []byte) *Sender {
-	return &Sender{campaigns: campaigns, users: users, tokens: tokens, gmail: gm, redis: rdb, siteURL: siteURL, unsubKey: unsubKey}
+func NewSender(campaigns *campaign.Repository, users *user.Service, tokens *token.Service, gm *gmail.Service, rdb *redis.Client, cfg *config.Config) *Sender {
+	return &Sender{campaigns: campaigns, users: users, tokens: tokens, gmail: gm, redis: rdb, cfg: cfg, siteURL: cfg.FrontendURL, unsubKey: cfg.UnsubscribeKey()}
 }
 
 func (s *Sender) Handle(ctx context.Context, t *asynq.Task) error {
@@ -41,18 +45,40 @@ func (s *Sender) Handle(ctx context.Context, t *asynq.Task) error {
 		return fmt.Errorf("sender: bad payload: %v: %w", err, asynq.SkipRetry)
 	}
 
-	// Guards against sending twice: only queued/sending recipients proceed
-	ok, err := s.campaigns.StartSending(ctx, p.RecipientID)
+	rec, err := s.campaigns.FindRecipient(ctx, p.RecipientID)
+	if errors.Is(err, campaign.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("sender: find recipient: %w", err)
+	}
+	if rec.Status != campaign.RecipientQueued && rec.Status != campaign.RecipientSending {
+		return nil
+	}
+
+	// Delayed and retried tasks can become ready together. Apply the pause
+	// here too so they cannot send back-to-back when the queue catches up.
+	lease := queue.SendTaskTimeout + time.Duration(config.MaxSendIntervalSeconds)*time.Second
+	release, err := s.redis.AcquireSendSlot(ctx, rec.UserID, lease)
+	if err != nil {
+		return fmt.Errorf("sender: acquire send slot: %w", err)
+	}
+	var pause time.Duration
+	defer func() {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		if err := release(releaseCtx, pause); err != nil {
+			slog.Error("sender: release send slot", "err", err, "user_id", rec.UserID)
+		}
+	}()
+
+	// Recheck after waiting: the recipient could have been cancelled or sent.
+	ok, err := s.campaigns.StartSending(ctx, rec.ID)
 	if err != nil {
 		return fmt.Errorf("sender: start: %w", err)
 	}
 	if !ok {
 		return nil
-	}
-
-	rec, err := s.campaigns.FindRecipient(ctx, p.RecipientID)
-	if err != nil {
-		return fmt.Errorf("sender: find recipient: %w", err)
 	}
 
 	c, err := s.campaigns.FindWithAttachments(ctx, rec.CampaignID)
@@ -97,6 +123,7 @@ func (s *Sender) Handle(ctx context.Context, t *asynq.Task) error {
 		return fmt.Errorf("sender: build message: %v: %w", err, asynq.SkipRetry)
 	}
 
+	pause = s.cfg.SendPause(c.SendIntervalSeconds)
 	msg, err := s.gmail.Send(ctx, u.ID, raw)
 	if err == nil {
 		if err := s.campaigns.MarkSent(ctx, rec.ID, msg.Id, msg.ThreadId); err != nil {

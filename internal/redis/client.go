@@ -3,6 +3,7 @@ package redis
 import (
 	"airletter/internal/config"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"time"
@@ -72,6 +73,48 @@ func (c *Client) NextSendAt(ctx context.Context, userID uint) (time.Time, error)
 func (c *Client) SetNextSendAt(ctx context.Context, userID uint, at time.Time) error {
 	ttl := time.Until(at) + time.Hour
 	return c.rdb.Set(ctx, nextSendKey(userID), at.UnixMilli(), ttl).Err()
+}
+
+// Releasing a slot starts the cooldown only if the caller still owns it.
+var releaseSendSlot = redis.NewScript(`
+if redis.call("GET", KEYS[1]) ~= ARGV[1] then
+    return 0
+end
+if tonumber(ARGV[2]) > 0 then
+    return redis.call("PEXPIRE", KEYS[1], ARGV[2])
+end
+return redis.call("DEL", KEYS[1])
+`)
+
+// AcquireSendSlot serializes Gmail calls for one account across workers. The
+// lease expires if the worker stops, and release keeps the slot reserved for
+// the campaign's pause after a send attempt.
+func (c *Client) AcquireSendSlot(ctx context.Context, userID uint, lease time.Duration) (func(context.Context, time.Duration) error, error) {
+	key := fmt.Sprintf("user:send_slot:%d", userID)
+	owner := rand.Text()
+	for {
+		acquired, err := c.rdb.SetNX(ctx, key, owner, lease).Result()
+		if err != nil {
+			return nil, err
+		}
+		if acquired {
+			return func(ctx context.Context, pause time.Duration) error {
+				return releaseSendSlot.Run(ctx, c.rdb, []string{key}, owner, pause.Milliseconds()).Err()
+			}, nil
+		}
+
+		remaining, err := c.rdb.PTTL(ctx, key).Result()
+		if err != nil {
+			return nil, err
+		}
+		// A running worker can shorten the lease when its Gmail call finishes.
+		wait := min(max(remaining, time.Millisecond), time.Second)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+		}
+	}
 }
 
 // Raw exposes the underlying client for other Redis-backed stores
