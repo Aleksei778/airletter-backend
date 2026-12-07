@@ -151,11 +151,18 @@ func (h *handler) extensionStart(c *gin.Context) {
 		return
 	}
 
-	c.Redirect(http.StatusFound, h.cfg.FrontendURL+"/login?next="+url.QueryEscape(extensionCompletePath))
+	h.redirectToExtensionLogin(c)
 }
 
-// extensionComplete: signed in on the website; make sure Gmail is connected,
-// then hand a one-time code back to the extension.
+func (h *handler) redirectToExtensionLogin(c *gin.Context) {
+	next := extensionCompletePath
+	if c.Query("account_only") == "1" {
+		next += "?account_only=1"
+	}
+	c.Redirect(http.StatusFound, h.cfg.FrontendURL+"/login?next="+url.QueryEscape(next))
+}
+
+// extensionComplete hands a one-time code back to the extension after website sign-in.
 func (h *handler) extensionComplete(c *gin.Context) {
 	extState, _ := sessions.Default(c).Get("ext_state").(string)
 	if extState == "" {
@@ -165,7 +172,14 @@ func (h *handler) extensionComplete(c *gin.Context) {
 
 	userID, ok := h.userFromCookie(c)
 	if !ok {
-		c.Redirect(http.StatusFound, h.cfg.FrontendURL+"/login?next="+url.QueryEscape(extensionCompletePath))
+		h.redirectToExtensionLogin(c)
+		return
+	}
+
+	// Updated extensions let users connect Gmail separately. Older versions
+	// still depend on this endpoint to start Google consent when needed.
+	if c.Query("account_only") == "1" {
+		h.extensionSucceed(c, userID, extState)
 		return
 	}
 
@@ -208,12 +222,17 @@ func (h *handler) extensionCallback(q url.Values) string {
 // ---- Google integration ----
 
 func (h *handler) googleConnect(c *gin.Context) {
+	forceConsent := c.Query("consent") == "1"
 	userID, ok := h.userFromCookie(c)
 	if !ok {
-		c.Redirect(http.StatusFound, h.cfg.FrontendURL+"/login?next="+url.QueryEscape("/dashboard"))
+		next := "/api/integrations/google/connect"
+		if forceConsent {
+			next += "?consent=1"
+		}
+		c.Redirect(http.StatusFound, h.cfg.FrontendURL+"/login?next="+url.QueryEscape(next))
 		return
 	}
-	h.startGoogle(c, userID, flowDashboard, c.Query("consent") == "1")
+	h.startGoogle(c, userID, flowDashboard, forceConsent)
 }
 
 // startGoogle binds the consent to the signed-in user through the session
@@ -225,6 +244,7 @@ func (h *handler) startGoogle(c *gin.Context, userID uint, flow string, forceCon
 	session.Set("oauth_state", state)
 	session.Set("oauth_user", strconv.FormatUint(uint64(userID), 10))
 	session.Set("oauth_flow", flow)
+	session.Set("oauth_force_consent", forceConsent)
 	if err := session.Save(); err != nil {
 		slog.Error("auth: save session", "err", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "session error"})
@@ -246,6 +266,7 @@ func (h *handler) googleCallback(c *gin.Context) {
 	session := sessions.Default(c)
 	state, _ := session.Get("oauth_state").(string)
 	flow, _ := session.Get("oauth_flow").(string)
+	forcedConsent, _ := session.Get("oauth_force_consent").(bool)
 	extState, _ := session.Get("ext_state").(string)
 	userID64, _ := strconv.ParseUint(stringOr(session.Get("oauth_user"), "0"), 10, 64)
 	userID := uint(userID64)
@@ -273,7 +294,7 @@ func (h *handler) googleCallback(c *gin.Context) {
 
 	err := h.svc.ConnectGoogle(c.Request.Context(), userID, c.Query("code"))
 	switch {
-	case errors.Is(err, ErrConsentRequired):
+	case errors.Is(err, ErrConsentRequired) && !forcedConsent:
 		h.startGoogle(c, userID, flow, true)
 		return
 	case errors.Is(err, ErrMissingScopes):
